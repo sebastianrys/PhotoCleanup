@@ -65,7 +65,7 @@ struct SwipeView: View {
             .accessibilityLabel("Filters")
 
             Menu {
-                Section("\(library.deletedTotal) deleted · \(library.bytesFreed.formatted(.byteCount(style: .file))) freed") {
+                Section(cleanupStats) {
                     Button("Show Kept Photos Again", systemImage: "arrow.counterclockwise") {
                         library.forgetKept()
                     }
@@ -77,6 +77,14 @@ struct SwipeView: View {
         }
         .padding(.horizontal, 20)
         .padding(.top, 8)
+    }
+
+    /// e.g. "12 deleted · 340 MB freed". Leaves the size out until there is one
+    /// (deletions made before sizes were tracked count as zero).
+    private var cleanupStats: String {
+        let deleted = "\(library.deletedTotal) deleted"
+        guard library.bytesFreed > 0 else { return deleted }
+        return "\(deleted) · \(library.bytesFreed.formatted(.byteCount(style: .file))) freed"
     }
 
     // MARK: - Cards

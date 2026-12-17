@@ -18,11 +18,16 @@ struct AssetImageView: View {
         Color(.secondarySystemBackground)
             .overlay {
                 if let image {
+                    // Scaled to fill, this spills past the frame for tall or wide
+                    // photos. clipped() hides the spill but doesn't stop it taking
+                    // touches, so it's made untouchable (it once covered the header
+                    // buttons whenever a screenshot was on top).
                     Image(uiImage: image)
                         .resizable()
                         .scaledToFill()
                         .blur(radius: contentMode == .fit ? 30 : 0)
                         .opacity(contentMode == .fit ? 0.7 : 1)
+                        .allowsHitTesting(false)
                 }
             }
             .overlay {
@@ -36,6 +41,7 @@ struct AssetImageView: View {
                 if image == nil { ProgressView() }
             }
             .clipped()
+            .contentShape(Rectangle()) // touches only inside the frame
             .onAppear(perform: load)
             .onDisappear(perform: cancel)
     }
