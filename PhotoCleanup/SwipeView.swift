@@ -97,7 +97,7 @@ struct SwipeView: View {
                 }
                 ForEach(Array(cards.enumerated()).reversed(), id: \.element.localIdentifier) { position, asset in
                     let isTop = position == 0
-                    PhotoCard(asset: asset, offset: isTop ? dragOffset : .zero, threshold: threshold)
+                    PhotoCard(asset: asset, offset: isTop ? dragOffset : .zero, threshold: threshold, isTop: isTop)
                         .scaleEffect(1 - CGFloat(position) * 0.05)
                         .offset(y: CGFloat(position) * 28)
                         .animation(.spring(duration: 0.35), value: position)
