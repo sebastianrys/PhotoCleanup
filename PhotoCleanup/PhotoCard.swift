@@ -8,6 +8,9 @@ struct PhotoCard: View {
     var offset: CGSize = .zero
     var threshold: CGFloat = 120
 
+    @Environment(PhotoLibrary.self) private var library
+    @State private var size: Int64?
+
     private var progress: CGFloat { max(-1, min(1, offset.width / threshold)) }
     private let shape = RoundedRectangle(cornerRadius: 28, style: .continuous)
 
@@ -29,6 +32,9 @@ struct PhotoCard: View {
             .clipShape(shape)
             .overlay(shape.strokeBorder(.white.opacity(0.15), lineWidth: 1))
             .shadow(color: .black.opacity(0.18), radius: 12, y: 6)
+            .task(id: asset.localIdentifier) {
+                size = await library.fileSize(of: asset)
+            }
     }
 
     private var details: some View {
@@ -38,6 +44,13 @@ struct PhotoCard: View {
                     .font(.headline)
             }
             HStack(spacing: 10) {
+                if asset.mediaType == .video {
+                    Label(Duration.seconds(asset.duration).formatted(.time(pattern: .minuteSecond)),
+                          systemImage: "video.fill")
+                }
+                if let size {
+                    Label(size.formatted(.byteCount(style: .file)), systemImage: "internaldrive")
+                }
                 if asset.mediaSubtypes.contains(.photoScreenshot) {
                     Label("Screenshot", systemImage: "camera.viewfinder")
                 }
@@ -49,6 +62,7 @@ struct PhotoCard: View {
                 }
             }
             .font(.caption.weight(.medium))
+            .lineLimit(1)
         }
         .foregroundStyle(.white)
         .padding(20)

@@ -8,6 +8,7 @@ struct ReviewView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var isDeleting = false
     @State private var errorMessage: String?
+    @State private var totalBytes: Int64?
 
     private let columns = [GridItem(.adaptive(minimum: 105), spacing: 4)]
 
@@ -24,7 +25,7 @@ struct ReviewView: View {
                     )
                 } else {
                     ScrollView {
-                        Text("Tap a photo to keep it. Deleted photos stay in Recently Deleted for 30 days.")
+                        Text(note)
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -42,6 +43,15 @@ struct ReviewView: View {
                                         contentMode: .fill
                                     )
                                     .aspectRatio(1, contentMode: .fit)
+                                    .overlay(alignment: .bottomLeading) {
+                                        if asset.mediaType == .video {
+                                            Image(systemName: "video.fill")
+                                                .font(.caption)
+                                                .foregroundStyle(.white)
+                                                .shadow(radius: 2)
+                                                .padding(6)
+                                        }
+                                    }
                                     .overlay(alignment: .topTrailing) {
                                         Image(systemName: "trash.circle.fill")
                                             .font(.title2)
@@ -74,7 +84,7 @@ struct ReviewView: View {
                             if isDeleting {
                                 ProgressView()
                             } else {
-                                Text("Delete \(marked.count) \(marked.count == 1 ? "Photo" : "Photos")")
+                                Text(deleteTitle(count: marked.count))
                             }
                         }
                         .frame(maxWidth: .infinity)
@@ -92,7 +102,27 @@ struct ReviewView: View {
             } message: {
                 Text(errorMessage ?? "")
             }
+            .task(id: marked.map(\.localIdentifier)) {
+                totalBytes = await library.totalSize(of: marked)
+            }
         }
+    }
+
+    private var formattedTotal: String? {
+        totalBytes.map { $0.formatted(.byteCount(style: .file)) }
+    }
+
+    private var note: String {
+        let tip = "Tap a photo to keep it."
+        guard let formattedTotal else {
+            return "\(tip) Deleted photos stay in Recently Deleted for 30 days."
+        }
+        return "\(tip) These take up \(formattedTotal). They stay in Recently Deleted for 30 days, then the space is freed."
+    }
+
+    private func deleteTitle(count: Int) -> String {
+        let title = "Delete \(count) \(count == 1 ? "Photo" : "Photos")"
+        return formattedTotal.map { "\(title) · \($0)" } ?? title
     }
 
     private func delete() async {

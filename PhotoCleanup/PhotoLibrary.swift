@@ -32,25 +32,38 @@ final class PhotoLibrary {
     }
 
     private(set) var access: Access
+    private(set) var filter: PhotoFilter
     private(set) var assets: [PHAsset] = []
     private(set) var index = 0
     private(set) var markedForDeletion: [PHAsset] = []
     private(set) var history: [Decision] = []
     private(set) var deletedTotal: Int
+    private(set) var bytesFreed: Int64
+    /// True while the queue is being built for the current filter.
+    private(set) var isLoading = true
+    /// 0...1 while measuring file sizes for "Largest first", otherwise nil.
+    private(set) var sizingProgress: Double?
 
     let imageManager = PHCachingImageManager()
 
     @ObservationIgnored private var keptIDs: Set<String>
+    @ObservationIgnored private var sizeCache: [String: Int64] = [:]
+    @ObservationIgnored private var loadGeneration = 0
     @ObservationIgnored private let defaults = UserDefaults.standard
 
     private enum Keys {
         static let kept = "keptAssetIDs"
         static let deletedTotal = "deletedTotal"
+        static let bytesFreed = "bytesFreed"
+        static let filter = "filter"
     }
 
     init() {
         keptIDs = Set(defaults.stringArray(forKey: Keys.kept) ?? [])
         deletedTotal = defaults.integer(forKey: Keys.deletedTotal)
+        bytesFreed = Int64(defaults.integer(forKey: Keys.bytesFreed))
+        filter = defaults.data(forKey: Keys.filter)
+            .flatMap { try? JSONDecoder().decode(PhotoFilter.self, from: $0) } ?? PhotoFilter()
         access = Self.map(PHPhotoLibrary.authorizationStatus(for: .readWrite))
     }
 
@@ -93,20 +106,115 @@ final class PhotoLibrary {
         }
     }
 
-    // MARK: - Loading
+    // MARK: - Filtering and loading
 
-    /// Fetches every photo, newest first, skipping ones already kept or marked.
+    func apply(_ newFilter: PhotoFilter) {
+        guard newFilter != filter else { return }
+        filter = newFilter
+        if let data = try? JSONEncoder().encode(newFilter) {
+            defaults.set(data, forKey: Keys.filter)
+        }
+        reload()
+    }
+
+    /// Rebuilds the queue for the current filter, skipping photos already kept
+    /// or marked. Runs in the background; for "Largest first" it measures every
+    /// file, which can take a few seconds on a big library.
     func reload() {
-        let options = PHFetchOptions()
-        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-        let result = PHAsset.fetchAssets(with: .image, options: options)
-        let all = result.count > 0 ? result.objects(at: IndexSet(integersIn: 0..<result.count)) : []
-
+        loadGeneration += 1
+        let generation = loadGeneration
+        let filter = filter
         let skip = keptIDs.union(markedForDeletion.map(\.localIdentifier))
-        assets = all.filter { !skip.contains($0.localIdentifier) }
-        index = 0
-        history = []
-        prefetch()
+        let knownSizes = sizeCache
+        isLoading = true
+        sizingProgress = nil
+
+        Task {
+            let found = await Task.detached(priority: .userInitiated) {
+                Self.fetchAssets(matching: filter).filter { !skip.contains($0.localIdentifier) }
+            }.value
+            guard generation == loadGeneration else { return } // a newer filter took over
+
+            var ordered = found
+            if filter.order == .largest {
+                sizingProgress = 0
+                let report: @Sendable (Double) -> Void = { [weak self] progress in
+                    Task { @MainActor in
+                        guard let self, generation == self.loadGeneration else { return }
+                        self.sizingProgress = progress
+                    }
+                }
+                let sizes = await Task.detached(priority: .userInitiated) {
+                    Self.measureSizes(of: found, known: knownSizes, progress: report)
+                }.value
+                guard generation == loadGeneration else { return }
+                sizeCache.merge(sizes) { _, new in new }
+                ordered.sort { (sizes[$0.localIdentifier] ?? 0) > (sizes[$1.localIdentifier] ?? 0) }
+            }
+
+            assets = ordered
+            index = 0
+            history = []
+            isLoading = false
+            sizingProgress = nil
+            prefetch()
+        }
+    }
+
+    nonisolated private static func fetchAssets(matching filter: PhotoFilter) -> [PHAsset] {
+        let image = PHAssetMediaType.image.rawValue
+        let video = PHAssetMediaType.video.rawValue
+        var predicates: [NSPredicate] = []
+
+        switch filter.kind {
+        case .everything:
+            predicates.append(NSPredicate(format: "mediaType == %d || mediaType == %d", image, video))
+        case .photos, .selfies:
+            predicates.append(NSPredicate(format: "mediaType == %d", image))
+        case .videos:
+            predicates.append(NSPredicate(format: "mediaType == %d", video))
+        case .screenshots:
+            predicates.append(NSPredicate(format: "mediaType == %d && (mediaSubtypes & %d) != 0",
+                                          image, PHAssetMediaSubtype.photoScreenshot.rawValue))
+        case .livePhotos:
+            predicates.append(NSPredicate(format: "mediaType == %d && (mediaSubtypes & %d) != 0",
+                                          image, PHAssetMediaSubtype.photoLive.rawValue))
+        }
+
+        let calendar = Calendar.current
+        switch filter.age {
+        case .anyTime:
+            break
+        case .lastMonth:
+            let start = calendar.date(byAdding: .day, value: -30, to: .now)!
+            predicates.append(NSPredicate(format: "creationDate >= %@", start as NSDate))
+        case .lastYear:
+            let start = calendar.date(byAdding: .year, value: -1, to: .now)!
+            predicates.append(NSPredicate(format: "creationDate >= %@", start as NSDate))
+        case .olderThanYear:
+            let end = calendar.date(byAdding: .year, value: -1, to: .now)!
+            predicates.append(NSPredicate(format: "creationDate < %@", end as NSDate))
+        }
+
+        if filter.skipFavorites {
+            predicates.append(NSPredicate(format: "favorite == NO"))
+        }
+
+        let options = PHFetchOptions()
+        options.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: predicates)
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: filter.order == .oldest)]
+
+        let result: PHFetchResult<PHAsset>
+        if filter.kind == .selfies {
+            guard let album = PHAssetCollection.fetchAssetCollections(
+                with: .smartAlbum, subtype: .smartAlbumSelfPortraits, options: nil
+            ).firstObject else { return [] }
+            result = PHAsset.fetchAssets(in: album, options: options)
+        } else {
+            result = PHAsset.fetchAssets(with: options)
+        }
+        guard result.count > 0 else { return [] }
+        return result.objects(at: IndexSet(integersIn: 0..<result.count))
     }
 
     private func prefetch() {
@@ -116,6 +224,45 @@ final class PhotoLibrary {
             contentMode: .aspectFit,
             options: ImageLoading.options()
         )
+    }
+
+    // MARK: - File sizes
+
+    /// Bytes on disk for one item, counting every stored file (edited and
+    /// original versions, and the video half of a Live Photo).
+    nonisolated private static func measureSize(of asset: PHAsset) -> Int64 {
+        PHAssetResource.assetResources(for: asset).reduce(0) { total, resource in
+            total + ((resource.value(forKey: "fileSize") as? NSNumber)?.int64Value ?? 0)
+        }
+    }
+
+    nonisolated private static func measureSizes(
+        of assets: [PHAsset],
+        known: [String: Int64],
+        progress: @Sendable (Double) -> Void
+    ) -> [String: Int64] {
+        var sizes = known
+        let step = max(assets.count / 50, 1)
+        for (i, asset) in assets.enumerated() {
+            if sizes[asset.localIdentifier] == nil {
+                sizes[asset.localIdentifier] = measureSize(of: asset)
+            }
+            if i % step == 0 { progress(Double(i) / Double(assets.count)) }
+        }
+        return sizes
+    }
+
+    func fileSize(of asset: PHAsset) async -> Int64 {
+        if let known = sizeCache[asset.localIdentifier] { return known }
+        let size = await Task.detached(priority: .utility) { Self.measureSize(of: asset) }.value
+        sizeCache[asset.localIdentifier] = size
+        return size
+    }
+
+    func totalSize(of assets: [PHAsset]) async -> Int64 {
+        var total: Int64 = 0
+        for asset in assets { total += await fileSize(of: asset) }
+        return total
     }
 
     // MARK: - Decisions
@@ -165,8 +312,10 @@ final class PhotoLibrary {
     /// Deletes every marked photo in one request. iOS asks the user to confirm;
     /// if they cancel this throws and the photos stay marked.
     func deleteMarked() async throws {
-        let ids = markedForDeletion.map(\.localIdentifier)
+        let marked = markedForDeletion
+        let ids = marked.map(\.localIdentifier)
         guard !ids.isEmpty else { return }
+        let bytes = await totalSize(of: marked)
 
         try await PHPhotoLibrary.shared().performChanges {
             let toDelete = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
@@ -174,7 +323,9 @@ final class PhotoLibrary {
         }
 
         deletedTotal += ids.count
+        bytesFreed += bytes
         defaults.set(deletedTotal, forKey: Keys.deletedTotal)
+        defaults.set(bytesFreed, forKey: Keys.bytesFreed)
         markedForDeletion = []
         history = [] // deleted photos can't be swiped back
     }
